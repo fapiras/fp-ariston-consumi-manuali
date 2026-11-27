@@ -12,12 +12,14 @@ from typing import Any
 from aiohttp import ClientError
 from .vendor.ariston_net_api import ConnectionException, RateLimitException
 from .vendor.ariston_net_api.base_device import AristonBaseDevice
+from .vendor.ariston_net_api.lydos_hybrid_device import AristonLydosHybridDevice
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import COORDINATOR, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
+STATE_RETRY_DELAY_SECONDS = 10
 
 DEVICE_WRITE_PROPS: dict[str, str] = {
     "temperature": "water_heater_target_temperature",
@@ -96,7 +98,7 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator):
     async def _async_update_device_state(self):
         """Poll once and normalize cloud failures for Home Assistant."""
         try:
-            result = await self._async_device_update_state()
+            result = await self._async_read_state()
         except RateLimitException as error:
             raise UpdateFailed(
                 f"Ariston cloud rate limited; retry after {error.retry_after} seconds"
@@ -119,6 +121,35 @@ class DeviceDataUpdateCoordinator(DataUpdateCoordinator):
             else:
                 self.settings_update_success = True
                 self.settings_error = None
+        return result
+
+    async def _async_read_state(self):
+        """Give an isolated Lydos state HTTP 500 one delayed retry."""
+        try:
+            return await self._async_device_update_state()
+        except ConnectionException as error:
+            if (
+                error.args != (500,)
+                or not self._poll_settings
+                or not isinstance(self.device, AristonLydosHybridDevice)
+                or not self._verify_pending_writes
+                or not self.last_update_success
+            ):
+                raise
+
+        # The HTTP client has released the account queue, so other devices can
+        # refresh while this device waits. During an outage, subsequent scheduled
+        # polls go back to a single attempt until a reading succeeds.
+        await asyncio.sleep(STATE_RETRY_DELAY_SECONDS)
+        try:
+            result = await self._async_device_update_state()
+        except ConnectionException as error:
+            if error.args == (500,):
+                raise UpdateFailed(
+                    "Ariston state request failed: 500 (Lydos state retry also failed)"
+                ) from error
+            raise
+        _LOGGER.info("%s: Lydos state recovered after HTTP 500", self.name)
         return result
 
     async def async_execute_tracked_write(
